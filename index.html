@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Skyfall Runner</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #000; font-family: 'Segoe UI', Arial, sans-serif; }
+  canvas { display: block; }
+  #ui {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; color: #fff;
+  }
+  #score {
+    position: absolute; top: 20px; left: 20px;
+    font-size: 28px; font-weight: bold; text-shadow: 0 2px 8px rgba(0,0,0,0.7);
+  }
+  #start-screen, #game-over {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(0, 0, 0, 0.6); pointer-events: auto;
+  }
+  #game-over { display: none; }
+  h1 { font-size: 64px; margin-bottom: 10px; text-shadow: 0 0 30px rgba(100,180,255,0.8); }
+  .subtitle { font-size: 20px; opacity: 0.8; margin-bottom: 40px; }
+  .btn {
+    padding: 14px 48px; font-size: 22px; border: 2px solid #fff; background: transparent;
+    color: #fff; cursor: pointer; border-radius: 8px; transition: all 0.2s;
+    pointer-events: auto;
+  }
+  .btn:hover { background: rgba(255,255,255,0.15); transform: scale(1.05); }
+  #final-score { font-size: 48px; font-weight: bold; margin: 20px 0; }
+  .controls { font-size: 15px; opacity: 0.6; margin-top: 20px; }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <div id="score">0</div>
+
+  <div id="start-screen">
+    <h1>Skyfall Runner</h1>
+    <p class="subtitle">Dodge the obstacles. Survive as long as you can.</p>
+    <button class="btn" id="start-btn">Play</button>
+    <p class="controls">A/D or Arrow Keys to move &bull; Space to jump</p>
+  </div>
+
+  <div id="game-over">
+    <h1 style="font-size:48px">Game Over</h1>
+    <div id="final-score">0</div>
+    <button class="btn" id="restart-btn">Play Again</button>
+  </div>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ── Setup ──────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x0a0a2e, 0.012);
+renderer.setClearColor(0x0a0a2e);
+
+const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.1, 200);
+
+// ── Lights ─────────────────────────────────────────
+const ambient = new THREE.AmbientLight(0x334466, 1.2);
+scene.add(ambient);
+
+const dirLight = new THREE.DirectionalLight(0xffeedd, 1.8);
+dirLight.position.set(5, 15, 10);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.set(1024, 1024);
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 60;
+dirLight.shadow.camera.left = -20;
+dirLight.shadow.camera.right = 20;
+dirLight.shadow.camera.top = 30;
+dirLight.shadow.camera.bottom = -10;
+scene.add(dirLight);
+
+// ── Materials ──────────────────────────────────────
+const playerMat = new THREE.MeshStandardMaterial({ color: 0x44aaff, metalness: 0.3, roughness: 0.4 });
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x222244, metalness: 0.1, roughness: 0.8 });
+const obstacleMat = new THREE.MeshStandardMaterial({ color: 0xff3355, metalness: 0.2, roughness: 0.5 });
+const coinMat = new THREE.MeshStandardMaterial({ color: 0xffdd33, metalness: 0.6, roughness: 0.2, emissive: 0xffaa00, emissiveIntensity: 0.4 });
+
+// ── Ground tiles ───────────────────────────────────
+const TILE_LENGTH = 20;
+const TILE_COUNT = 8;
+const LANE_WIDTH = 3;
+const tileGeo = new THREE.BoxGeometry(12, 0.5, TILE_LENGTH);
+const tiles = [];
+
+function createTile(zPos) {
+  const tile = new THREE.Mesh(tileGeo, groundMat);
+  tile.position.set(0, -0.25, zPos);
+  tile.receiveShadow = true;
+  scene.add(tile);
+
+  // side rails (visual only)
+  const railGeo = new THREE.BoxGeometry(0.3, 0.6, TILE_LENGTH);
+  const railMat = new THREE.MeshStandardMaterial({ color: 0x3355aa, emissive: 0x1133aa, emissiveIntensity: 0.3 });
+  for (const side of [-1, 1]) {
+    const rail = new THREE.Mesh(railGeo, railMat);
+    rail.position.set(side * 5.85, 0.3, zPos);
+    scene.add(rail);
+    tile.userData.rails = tile.userData.rails || [];
+    tile.userData.rails.push(rail);
+  }
+
+  tile.userData.obstacles = [];
+  tile.userData.coins = [];
+  return tile;
+}
+
+// ── Obstacles & Coins ──────────────────────────────
+const obstacleGeos = [
+  new THREE.BoxGeometry(2.5, 2, 1.5),
+  new THREE.CylinderGeometry(0.8, 0.8, 2.5, 8),
+  new THREE.BoxGeometry(1.2, 3.5, 1.2),
+];
+const coinGeo = new THREE.OctahedronGeometry(0.4, 0);
+
+function populateTile(tile) {
+  // clear old
+  for (const obj of tile.userData.obstacles) scene.remove(obj);
+  for (const obj of tile.userData.coins) scene.remove(obj);
+  tile.userData.obstacles = [];
+  tile.userData.coins = [];
+
+  const count = 1 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < count; i++) {
+    const geo = obstacleGeos[Math.floor(Math.random() * obstacleGeos.length)];
+    const obs = new THREE.Mesh(geo, obstacleMat);
+    const lane = (Math.floor(Math.random() * 3) - 1) * LANE_WIDTH;
+    obs.position.set(
+      lane,
+      1,
+      tile.position.z - TILE_LENGTH / 2 + Math.random() * TILE_LENGTH
+    );
+    obs.rotation.y = Math.random() * Math.PI;
+    obs.castShadow = true;
+    scene.add(obs);
+    tile.userData.obstacles.push(obs);
+  }
+
+  // coins
+  const coinCount = Math.floor(Math.random() * 4);
+  for (let i = 0; i < coinCount; i++) {
+    const coin = new THREE.Mesh(coinGeo, coinMat);
+    const lane = (Math.floor(Math.random() * 3) - 1) * LANE_WIDTH;
+    coin.position.set(
+      lane,
+      1.2,
+      tile.position.z - TILE_LENGTH / 2 + Math.random() * TILE_LENGTH
+    );
+    scene.add(coin);
+    tile.userData.coins.push(coin);
+  }
+}
+
+// ── Player (spaceship) ────────────────────────────
+const player = new THREE.Group();
+
+// fuselage
+const fuselageGeo = new THREE.ConeGeometry(0.35, 1.8, 6);
+const fuselage = new THREE.Mesh(fuselageGeo, playerMat);
+fuselage.rotation.x = -Math.PI / 2;
+fuselage.castShadow = true;
+player.add(fuselage);
+
+// cockpit
+const cockpitMat = new THREE.MeshStandardMaterial({ color: 0x88ddff, metalness: 0.5, roughness: 0.1, emissive: 0x44aaff, emissiveIntensity: 0.3 });
+const cockpitGeo = new THREE.SphereGeometry(0.22, 8, 6);
+const cockpit = new THREE.Mesh(cockpitGeo, cockpitMat);
+cockpit.position.set(0, 0.15, -0.15);
+player.add(cockpit);
+
+// wings
+const wingMat = new THREE.MeshStandardMaterial({ color: 0x3388cc, metalness: 0.4, roughness: 0.3 });
+const wingGeo = new THREE.BoxGeometry(2.0, 0.06, 0.6);
+const wings = new THREE.Mesh(wingGeo, wingMat);
+wings.position.set(0, -0.05, 0.2);
+wings.castShadow = true;
+player.add(wings);
+
+// wing tips
+const tipGeo = new THREE.BoxGeometry(0.15, 0.25, 0.4);
+for (const side of [-1, 1]) {
+  const tip = new THREE.Mesh(tipGeo, wingMat);
+  tip.position.set(side * 1.0, 0.05, 0.2);
+  player.add(tip);
+}
+
+// tail fin
+const finGeo = new THREE.BoxGeometry(0.06, 0.5, 0.4);
+const fin = new THREE.Mesh(finGeo, wingMat);
+fin.position.set(0, 0.25, 0.6);
+player.add(fin);
+
+// engine glow
+const engineMat = new THREE.MeshStandardMaterial({ color: 0xff6600, emissive: 0xff4400, emissiveIntensity: 1.0 });
+const engineGeo = new THREE.CylinderGeometry(0.12, 0.18, 0.3, 6);
+const engine = new THREE.Mesh(engineGeo, engineMat);
+engine.rotation.x = Math.PI / 2;
+engine.position.set(0, 0, 0.9);
+player.add(engine);
+
+// engine flame (animated later)
+const flameMat = new THREE.MeshStandardMaterial({ color: 0xffaa00, emissive: 0xff6600, emissiveIntensity: 1.5, transparent: true, opacity: 0.8 });
+const flameGeo = new THREE.ConeGeometry(0.15, 0.6, 6);
+const flame = new THREE.Mesh(flameGeo, flameMat);
+flame.rotation.x = -Math.PI / 2;
+flame.position.set(0, 0, 1.2);
+player.add(flame);
+
+player.castShadow = true;
+scene.add(player);
+
+// ── Stars background ───────────────────────────────
+const starGeo = new THREE.BufferGeometry();
+const starVerts = [];
+for (let i = 0; i < 1500; i++) {
+  starVerts.push((Math.random() - 0.5) * 200, Math.random() * 80 + 5, (Math.random() - 0.5) * 200);
+}
+starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starVerts, 3));
+const starMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.3 });
+const stars = new THREE.Points(starGeo, starMat);
+scene.add(stars);
+
+// ── Audio (Web Audio API — procedural, no files) ──
+let audioCtx = null;
+let engineOsc = null;
+let engineGain = null;
+
+function initAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  // master volume
+  const master = audioCtx.createGain();
+  master.gain.value = 0.4;
+  master.connect(audioCtx.destination);
+
+  // engine hum — low sawtooth drone
+  engineOsc = audioCtx.createOscillator();
+  engineOsc.type = 'sawtooth';
+  engineOsc.frequency.value = 55;
+  engineGain = audioCtx.createGain();
+  engineGain.gain.value = 0;
+  // filter to soften the sawtooth
+  const engineFilter = audioCtx.createBiquadFilter();
+  engineFilter.type = 'lowpass';
+  engineFilter.frequency.value = 200;
+  engineOsc.connect(engineFilter);
+  engineFilter.connect(engineGain);
+  engineGain.connect(master);
+  engineOsc.start();
+
+  // store master for sfx
+  audioCtx._master = master;
+}
+
+function playLaneSwitch() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.06);
+  gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.1);
+  osc.connect(gain);
+  gain.connect(audioCtx._master);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.1);
+}
+
+function playJump() {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(800, audioCtx.currentTime + 0.15);
+  gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.2);
+  osc.connect(gain);
+  gain.connect(audioCtx._master);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.2);
+}
+
+function playCoin() {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  // two-note chime
+  for (const [freq, delay] of [[1047, 0], [1319, 0.08]]) {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, t + delay);
+    gain.gain.linearRampToValueAtTime(0.2, t + delay + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.25);
+    osc.connect(gain);
+    gain.connect(audioCtx._master);
+    osc.start(t + delay);
+    osc.stop(t + delay + 0.25);
+  }
+}
+
+function playCrash() {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  // noise burst
+  const bufferSize = audioCtx.sampleRate * 0.4;
+  const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1);
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = buffer;
+  const noiseGain = audioCtx.createGain();
+  noiseGain.gain.setValueAtTime(0.35, t);
+  noiseGain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+  const noiseFilter = audioCtx.createBiquadFilter();
+  noiseFilter.type = 'lowpass';
+  noiseFilter.frequency.setValueAtTime(3000, t);
+  noiseFilter.frequency.exponentialRampToValueAtTime(200, t + 0.3);
+  noise.connect(noiseFilter);
+  noiseFilter.connect(noiseGain);
+  noiseGain.connect(audioCtx._master);
+  noise.start(t);
+  noise.stop(t + 0.4);
+
+  // low boom
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(150, t);
+  osc.frequency.exponentialRampToValueAtTime(30, t + 0.3);
+  gain.gain.setValueAtTime(0.3, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + 0.4);
+  osc.connect(gain);
+  gain.connect(audioCtx._master);
+  osc.start(t);
+  osc.stop(t + 0.4);
+}
+
+function setEngineOn(on) {
+  if (!engineGain) return;
+  engineGain.gain.linearRampToValueAtTime(on ? 0.12 : 0, audioCtx.currentTime + 0.1);
+}
+
+function updateEngineSpeed(spd) {
+  if (!engineOsc) return;
+  // pitch rises with speed
+  engineOsc.frequency.linearRampToValueAtTime(45 + spd * 1.5, audioCtx.currentTime + 0.1);
+}
+
+// ── Game state ─────────────────────────────────────
+let state = 'start'; // start | playing | dead
+let score = 0;
+let speed = 0;
+let playerX = 0;
+let targetX = 0;
+let currentLane = 0; // -1, 0, 1
+let velocityY = 0;
+let playerY = 0.55;
+let onGround = true;
+let distance = 0;
+const keys = {};
+
+const scoreEl = document.getElementById('score');
+const startScreen = document.getElementById('start-screen');
+const gameOverScreen = document.getElementById('game-over');
+const finalScoreEl = document.getElementById('final-score');
+
+function init() {
+  score = 0;
+  speed = 12;
+  playerX = 0;
+  targetX = 0;
+  currentLane = 0;
+  velocityY = 0;
+  playerY = 0.55;
+  onGround = true;
+  distance = 0;
+  scoreEl.textContent = '0';
+
+  // clear old tiles
+  for (const t of tiles) {
+    for (const obj of t.userData.obstacles) scene.remove(obj);
+    for (const obj of t.userData.coins) scene.remove(obj);
+    if (t.userData.rails) for (const r of t.userData.rails) scene.remove(r);
+    scene.remove(t);
+  }
+  tiles.length = 0;
+
+  for (let i = 0; i < TILE_COUNT; i++) {
+    const tile = createTile(-i * TILE_LENGTH);
+    if (i > 1) populateTile(tile);
+    tiles.push(tile);
+  }
+
+  player.position.set(0, 0.55, 0);
+  camera.position.set(0, 5, 8);
+  camera.lookAt(0, 1, -5);
+}
+
+function startGame() {
+  initAudio();
+  init();
+  state = 'playing';
+  startScreen.style.display = 'none';
+  gameOverScreen.style.display = 'none';
+  setEngineOn(true);
+}
+
+function die() {
+  state = 'dead';
+  finalScoreEl.textContent = score;
+  gameOverScreen.style.display = 'flex';
+  playCrash();
+  setEngineOn(false);
+}
+
+// ── Input ──────────────────────────────────────────
+document.addEventListener('keydown', e => {
+  if (state === 'playing') {
+    if ((e.code === 'ArrowLeft' || e.code === 'KeyA') && currentLane > -1) {
+      currentLane--;
+      targetX = currentLane * LANE_WIDTH;
+      playLaneSwitch();
+    } else if ((e.code === 'ArrowRight' || e.code === 'KeyD') && currentLane < 1) {
+      currentLane++;
+      targetX = currentLane * LANE_WIDTH;
+      playLaneSwitch();
+    }
+  }
+  keys[e.code] = true;
+});
+document.addEventListener('keyup', e => { keys[e.code] = false; });
+document.getElementById('start-btn').addEventListener('click', startGame);
+document.getElementById('restart-btn').addEventListener('click', startGame);
+
+// Touch controls
+let touchStartX = 0;
+document.addEventListener('touchstart', e => {
+  touchStartX = e.touches[0].clientX;
+  if (state === 'playing' && onGround) {
+    velocityY = 8;
+    onGround = false;
+  }
+});
+document.addEventListener('touchmove', e => {
+  const dx = e.touches[0].clientX - touchStartX;
+  if (dx < -30) targetX = -LANE_WIDTH;
+  else if (dx > 30) targetX = LANE_WIDTH;
+  else targetX = 0;
+});
+document.addEventListener('touchend', () => { targetX = playerX > 1 ? LANE_WIDTH : playerX < -1 ? -LANE_WIDTH : 0; });
+
+// ── Collision ──────────────────────────────────────
+const playerBox = new THREE.Box3();
+const obsBox = new THREE.Box3();
+
+function checkCollisions() {
+  playerBox.setFromCenterAndSize(player.position, new THREE.Vector3(0.8, 1.0, 0.8));
+
+  for (const tile of tiles) {
+    for (const obs of tile.userData.obstacles) {
+      obsBox.setFromObject(obs);
+      if (playerBox.intersectsBox(obsBox)) {
+        die();
+        return;
+      }
+    }
+    for (let i = tile.userData.coins.length - 1; i >= 0; i--) {
+      const coin = tile.userData.coins[i];
+      if (player.position.distanceTo(coin.position) < 1.2) {
+        scene.remove(coin);
+        tile.userData.coins.splice(i, 1);
+        score += 50;
+        playCoin();
+      }
+    }
+  }
+}
+
+// ── Game loop ──────────────────────────────────────
+const clock = new THREE.Clock();
+
+function update() {
+  requestAnimationFrame(update);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  if (state === 'playing') {
+    // speed increases over time
+    speed += dt * 0.3;
+    distance += speed * dt;
+
+    // score
+    score = Math.max(score, Math.floor(distance));
+    scoreEl.textContent = score;
+
+    // horizontal movement (lane switching handled in keydown)
+    playerX += (targetX - playerX) * Math.min(1, dt * 12);
+
+    // jump
+    if ((keys['Space'] || keys['ArrowUp'] || keys['KeyW']) && onGround) {
+      velocityY = 8;
+      onGround = false;
+      playJump();
+    }
+
+    // update engine pitch with speed
+    updateEngineSpeed(speed);
+    velocityY -= 22 * dt;
+    playerY += velocityY * dt;
+    if (playerY <= 0.55) {
+      playerY = 0.55;
+      velocityY = 0;
+      onGround = true;
+    }
+
+    player.position.set(playerX, playerY, 0);
+    // tilt ship when moving between lanes
+    player.rotation.z = (targetX - playerX) * 0.8;
+    // animate engine flame
+    flame.scale.y = 0.8 + Math.sin(Date.now() * 0.02) * 0.3;
+    flame.scale.x = 0.9 + Math.sin(Date.now() * 0.015) * 0.2;
+
+    // move tiles
+    for (const tile of tiles) {
+      tile.position.z += speed * dt;
+      if (tile.userData.rails) {
+        for (const r of tile.userData.rails) r.position.z = tile.position.z;
+      }
+      for (const obs of tile.userData.obstacles) obs.position.z += speed * dt;
+      for (const coin of tile.userData.coins) {
+        coin.position.z += speed * dt;
+        coin.rotation.y += dt * 3;
+        coin.rotation.x += dt * 2;
+      }
+    }
+
+    // recycle tiles
+    tiles.sort((a, b) => a.position.z - b.position.z);
+    const frontTile = tiles[0];
+    const backTile = tiles[tiles.length - 1];
+    if (backTile.position.z > TILE_LENGTH) {
+      backTile.position.z = frontTile.position.z - TILE_LENGTH;
+      if (backTile.userData.rails) {
+        for (const r of backTile.userData.rails) r.position.z = backTile.position.z;
+      }
+      populateTile(backTile);
+    }
+
+    // camera follow
+    camera.position.set(playerX * 0.3, 4.5 + playerY * 0.3, 8);
+    camera.lookAt(playerX * 0.5, 1, -8);
+
+    // move lights with player
+    dirLight.position.set(playerX + 5, 15, 10);
+    dirLight.target.position.set(playerX, 0, -5);
+
+    // move stars slowly
+    stars.position.z += speed * dt * 0.1;
+
+    checkCollisions();
+  }
+
+  // animate coins even on menus
+  if (state !== 'playing') {
+    for (const tile of tiles) {
+      for (const coin of tile.userData.coins) {
+        coin.rotation.y += dt * 3;
+      }
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+// ── Resize ─────────────────────────────────────────
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+update();
+</script>
+</body>
+</html>
